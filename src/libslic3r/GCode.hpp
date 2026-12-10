@@ -598,6 +598,11 @@ private:
     int                                 m_wave_temp_tool = -1;
     int                                 m_wave_temp_restore = 0;
     std::string                         wave_temp_restore_gcode();
+    // Orca: wave fan override scope: the open ";_WAVE_OVERHANG_FAN_START" marker, empty when closed.
+    // Opened by the first path of a run that wants the override, closed by the next path that
+    // wants another (or no) override, a tool change or the layer end.
+    std::string                         m_wave_fan_scope;
+    std::string                         wave_fan_scope_close_gcode();
 
     std::unique_ptr<CoolingBuffer>      m_cooling_buffer;
     std::unique_ptr<SpiralVase>         m_spiral_vase;

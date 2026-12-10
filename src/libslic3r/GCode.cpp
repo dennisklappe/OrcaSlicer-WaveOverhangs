@@ -2428,6 +2428,7 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     m_max_layer_z  = 0.f;
     m_last_width = 0.f;
     m_is_role_based_fan_on.fill(false);
+    m_wave_fan_scope.clear();
 
     m_fan_mover.release();
     
@@ -5558,6 +5559,7 @@ LayerResult GCode::process_layer(
     // were emitted on this layer and the accumulated wave-extrusion time is
     // below the threshold, pad with G4 so the wave bed has time to solidify
     // before the next layer lands on it.
+    gcode += wave_fan_scope_close_gcode();
     gcode += wave_temp_restore_gcode();
     if (m_wave_layer_accumulated_time > 0.) {
         const double min_layer_time = m_wave_layer_min_time;
@@ -6353,6 +6355,15 @@ std::string GCode::wave_temp_restore_gcode()
     return gcode;
 }
 
+// Orca: close the wave fan override scope (CoolingBuffer restores the regular fan speed).
+std::string GCode::wave_fan_scope_close_gcode()
+{
+    if (m_wave_fan_scope.empty())
+        return {};
+    m_wave_fan_scope.clear();
+    return ";_WAVE_OVERHANG_FAN_END\n";
+}
+
 std::string GCode::_extrude(const ExtrusionPath &path, std::string description, double speed)
 {
     std::string gcode;
@@ -6392,16 +6403,25 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
                                        && m_enable_cooling_markers;
     if (path.wave_overhang)
         m_inside_wave_overhang = true;
-    if (wave_fan_active) {
-        char buf[64];
-        snprintf(buf, sizeof(buf), ";_WAVE_OVERHANG_FAN_START %d %d\n",
-                 wave_main_fan, wave_aux_fan);
-        gcode += buf;
-    } else if (wave_floor_fan_active) {
-        char buf[64];
-        snprintf(buf, sizeof(buf), ";_WAVE_OVERHANG_FAN_START %d %d\n",
-                 wave_floor_main_fan, wave_floor_aux_fan);
-        gcode += buf;
+    // The fan scope spans the whole run of consecutive paths that want the same override, like the
+    // temperature scope below. Opening and closing it per path put two M106 around every wave line
+    // (about a thousand per wave layer), which overflows the move queue of some Klipper firmwares (#96).
+    {
+        std::string wanted_fan_scope;
+        if (wave_fan_active) {
+            char buf[64];
+            snprintf(buf, sizeof(buf), ";_WAVE_OVERHANG_FAN_START %d %d\n", wave_main_fan, wave_aux_fan);
+            wanted_fan_scope = buf;
+        } else if (wave_floor_fan_active) {
+            char buf[64];
+            snprintf(buf, sizeof(buf), ";_WAVE_OVERHANG_FAN_START %d %d\n", wave_floor_main_fan, wave_floor_aux_fan);
+            wanted_fan_scope = buf;
+        }
+        if (wanted_fan_scope != m_wave_fan_scope) {
+            gcode += wave_fan_scope_close_gcode();
+            gcode += wanted_fan_scope;
+            m_wave_fan_scope = std::move(wanted_fan_scope);
+        }
     }
 
     // Orca: wave-overhang nozzle temperature override. M104 (no wait) at region start,
@@ -7331,9 +7351,8 @@ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, 
         m_wave_layer_accumulated_time += unscale<double>(path.length()) / std::max(0.01, speed);
     }
 
-    // Orca: wave-overhang: close fan-override scope and clear state flag.
-    if (wave_fan_active || wave_floor_fan_active)
-        gcode += ";_WAVE_OVERHANG_FAN_END\n";
+    // Orca: wave-overhang: clear state flag. The fan-override scope stays open until a path
+    // that does not want it, a tool change or the layer end closes it.
     if (path.wave_overhang)
         m_inside_wave_overhang = false;
 
@@ -7774,6 +7793,10 @@ std::string GCode::set_extruder(unsigned int new_filament_id, double print_z, bo
     if (!m_writer.need_toolchange(new_filament_id))
         return "";
 
+    // Orca: a tool change ends any open wave fan override scope; the CoolingBuffer resets the
+    // fan for the new extruder, so a scope left open would not be applied again.
+    const std::string wave_fan_scope_end = wave_fan_scope_close_gcode();
+
     // if we are running a single-extruder setup, just set the extruder and return nothing
     if (!m_writer.multiple_extruders) {
         this->placeholder_parser().set("current_extruder", new_filament_id);
@@ -7805,14 +7828,14 @@ std::string GCode::set_extruder(unsigned int new_filament_id, double print_z, bo
         }
 
         gcode += m_writer.toolchange(new_filament_id);
-        return gcode;
+        return wave_fan_scope_end + gcode;
     }
 
     // BBS. Should be placed before retract.
     m_toolchange_count++;
 
     // prepend retraction on the current extruder
-    std::string gcode = this->retract(true, false);
+    std::string gcode = wave_fan_scope_end + this->retract(true, false);
 
     // Always reset the extrusion path, even if the tool change retract is set to zero.
     m_wipe.reset_path();
